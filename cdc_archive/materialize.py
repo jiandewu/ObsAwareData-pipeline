@@ -4,7 +4,8 @@ Writes every archived file (or those released on or before --as-of) decompressed
 the layout the snapshot registries expect: dated `<prefix>_<YYYYMMDD>.csv` files in one folder per
 dataset. `box_archive` files keep their original names, so their bytes, and therefore their
 snapshot ids (which embed the file's SHA-256), are unchanged; `cdc_api` files are named from the
-dataset's prefix and their US Eastern release date. Point OAD_DATA_ROOT at --out.
+dataset's prefix and their US Eastern release date. When a dataset has more than one archived
+release on a date, the last one is used. Point OAD_DATA_ROOT at --out.
 
 Compressed files are downloaded once into --cache (reused across runs, e.g. with actions/cache)
 and every file is checked against the registry's SHA-256 before and after decompression. Files
@@ -76,6 +77,28 @@ def origin_repo() -> str | None:
     return m.group(1) if m else None
 
 
+def select_targets(rows: list[dict], out: Path) -> dict[Path, dict]:
+    """The registry row to write at each destination path."""
+    targets: dict[Path, dict] = {}
+    for r in rows:
+        folder, prefix = LAYOUT[(r["stream_id"], r["release_channel"])]
+        name = r["original_filename"] or f"{prefix}_{r['as_of_date'].replace('-', '')}.csv"
+        dest = out / folder / name
+        if dest in targets:
+            prev = targets[dest]
+            if not (r["rows_updated_at"] and prev["rows_updated_at"]):
+                raise SystemExit(f"two archived files map to {dest} ({prev['file']}, {r['file']})")
+            # CDC can publish a dataset more than once a day; the pipeline reads one file per day, so the
+            # day's last release is used and earlier ones are skipped (they stay in the archive)
+            keep, skip = (r, prev) if r["rows_updated_at"] > prev["rows_updated_at"] else (prev, r)
+            print(f"  {r['as_of_date']} {r['stream_id']}/{r['release_channel']}: using {keep['file']}, "
+                  f"skipping the earlier {skip['file']}", flush=True)
+            targets[dest] = keep
+            continue
+        targets[dest] = r
+    return targets
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True, type=Path)
@@ -87,14 +110,7 @@ def main() -> None:
     args = p.parse_args()
 
     rows = [r for r in read_registry(args.registry) if not args.as_of or r["as_of_date"] <= args.as_of]
-    targets = {}
-    for r in rows:
-        folder, prefix = LAYOUT[(r["stream_id"], r["release_channel"])]
-        name = r["original_filename"] or f"{prefix}_{r['as_of_date'].replace('-', '')}.csv"
-        dest = args.out / folder / name
-        if dest in targets:
-            raise SystemExit(f"two archived files map to {dest} ({targets[dest]['file']}, {r['file']})")
-        targets[dest] = r
+    targets = select_targets(rows, args.out)
     args.cache.mkdir(parents=True, exist_ok=True)
     done = 0
     for dest, r in sorted(targets.items(), key=lambda t: (t[1]["as_of_date"], t[1]["file"])):
